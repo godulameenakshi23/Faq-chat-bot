@@ -1,0 +1,383 @@
+import { useState, useRef, useEffect } from "react";
+
+// ─── FAQ Dataset ──────────────────────────────────────────────────────────────
+const FAQ_DATA = [
+  { q: "How do I reset my password?", a: "Go to the login page and click 'Forgot Password'. Enter your email address, and we'll send you a reset link within a few minutes. Check your spam folder if it doesn't arrive." },
+  { q: "How can I track my order?", a: "Once your order ships, you'll receive a confirmation email with a tracking number. You can use that number on our website under 'Order Tracking' or directly on the carrier's website." },
+  { q: "What is the return policy?", a: "We offer a 30-day hassle-free return policy. Items must be in their original condition and packaging. To start a return, go to 'My Orders' and click 'Request Return'." },
+  { q: "How long does shipping take?", a: "Standard shipping takes 5–7 business days. Express shipping (2–3 days) and overnight options are also available at checkout for an additional fee." },
+  { q: "Can I change or cancel my order?", a: "Orders can be modified or cancelled within 1 hour of placing them. After that, the order is processed for shipping. Contact support immediately if you need changes." },
+  { q: "What payment methods do you accept?", a: "We accept Visa, MasterCard, American Express, PayPal, Apple Pay, and Google Pay. All transactions are secured with 256-bit SSL encryption." },
+  { q: "Is my personal information secure?", a: "Yes. We use industry-standard encryption and never sell your data to third parties. Read our Privacy Policy for full details on how we protect your information." },
+  { q: "How do I contact customer support?", a: "You can reach us via live chat (Mon–Fri, 9am–6pm EST), email at support@store.com, or call 1-800-HELP-NOW. We aim to respond within 24 hours." },
+  { q: "Do you ship internationally?", a: "Yes, we ship to over 50 countries. International orders may incur customs duties, which are the responsibility of the recipient. Delivery takes 10–20 business days." },
+  { q: "How do I apply a discount or coupon code?", a: "At checkout, you'll see a 'Promo Code' field. Enter your code and click 'Apply'. The discount will be reflected in your order total before payment." },
+  { q: "What if my item arrives damaged?", a: "We're sorry to hear that! Take photos of the damaged item and packaging, then contact our support team within 48 hours. We'll send a replacement or issue a full refund." },
+  { q: "Can I exchange an item?", a: "Absolutely! Visit 'My Orders', select the item, and choose 'Exchange'. Pick your desired size or color, and we'll ship the new item once we receive your return." },
+  { q: "Do you have a loyalty or rewards program?", a: "Yes! Join our Rewards Club to earn 1 point per dollar spent. Points can be redeemed for discounts. Sign up for free from your account dashboard." },
+  { q: "How do I update my account information?", a: "Log in and go to 'Account Settings'. From there, you can update your name, email, phone number, shipping addresses, and payment methods." },
+  { q: "Are products covered by a warranty?", a: "Most products come with a 1-year manufacturer's warranty. Some premium items carry extended warranties. Warranty details are listed on each product page." },
+];
+
+// ─── NLP Utilities ────────────────────────────────────────────────────────────
+
+const STOP_WORDS = new Set([
+  "a","an","the","is","it","in","on","at","to","for","of","and","or","but",
+  "i","my","me","we","you","your","do","did","does","can","could","would",
+  "should","will","be","been","have","has","had","this","that","with","from",
+  "what","how","why","when","where","who","which","not","no","if","so","as",
+]);
+
+function tokenize(text) {
+  return text
+    .toLowerCase()
+    .replace(/[^\w\s]/g, "")
+    .split(/\s+/)
+    .filter((w) => w.length > 1 && !STOP_WORDS.has(w));
+}
+
+function buildTFIDF(corpus) {
+  const tokenizedCorpus = corpus.map(tokenize);
+  const N = tokenizedCorpus.length;
+  const df = {};
+  tokenizedCorpus.forEach((doc) => {
+    const seen = new Set(doc);
+    seen.forEach((term) => { df[term] = (df[term] || 0) + 1; });
+  });
+  const idf = {};
+  Object.keys(df).forEach((term) => {
+    idf[term] = Math.log((N + 1) / (df[term] + 1)) + 1;
+  });
+  const vectors = tokenizedCorpus.map((doc) => {
+    const tf = {};
+    doc.forEach((term) => { tf[term] = (tf[term] || 0) + 1; });
+    const vec = {};
+    Object.keys(tf).forEach((term) => {
+      vec[term] = (tf[term] / doc.length) * (idf[term] || 1);
+    });
+    return vec;
+  });
+  return { vectors, idf };
+}
+
+function queryVector(tokens, idf) {
+  const tf = {};
+  tokens.forEach((t) => { tf[t] = (tf[t] || 0) + 1; });
+  const vec = {};
+  tokens.forEach((t) => {
+    vec[t] = (tf[t] / tokens.length) * (idf[t] || 0.1);
+  });
+  return vec;
+}
+
+function cosineSim(a, b) {
+  const keys = new Set([...Object.keys(a), ...Object.keys(b)]);
+  let dot = 0, magA = 0, magB = 0;
+  keys.forEach((k) => {
+    const av = a[k] || 0, bv = b[k] || 0;
+    dot += av * bv;
+    magA += av * av;
+    magB += bv * bv;
+  });
+  return magA && magB ? dot / (Math.sqrt(magA) * Math.sqrt(magB)) : 0;
+}
+
+function findBestMatch(query, vectors, idf, threshold = 0.08) {
+  const tokens = tokenize(query);
+  if (!tokens.length) return null;
+  const qVec = queryVector(tokens, idf);
+  let best = -1, bestIdx = -1;
+  vectors.forEach((vec, i) => {
+    const sim = cosineSim(qVec, vec);
+    if (sim > best) { best = sim; bestIdx = i; }
+  });
+  return bestIdx >= 0 && best >= threshold ? { index: bestIdx, score: best } : null;
+}
+
+// ─── Pre-build TF-IDF on FAQ questions ───────────────────────────────────────
+const { vectors: faqVectors, idf: faqIdf } = buildTFIDF(FAQ_DATA.map((f) => f.q));
+
+// ─── Chat Message Component ───────────────────────────────────────────────────
+function Message({ msg }) {
+  const isUser = msg.role === "user";
+  return (
+    <div style={{
+      display: "flex",
+      justifyContent: isUser ? "flex-end" : "flex-start",
+      marginBottom: "14px",
+      animation: "fadeSlide 0.3s ease",
+    }}>
+      {!isUser && (
+        <div style={{
+          width: 34, height: 34, borderRadius: "50%", flexShrink: 0,
+          background: "linear-gradient(135deg, #00c9a7, #845ec2)",
+          display: "flex", alignItems: "center", justifyContent: "center",
+          fontSize: 16, marginRight: 10, marginTop: 2, boxShadow: "0 0 12px #00c9a740",
+        }}>🤖</div>
+      )}
+      <div style={{
+        maxWidth: "72%",
+        padding: "11px 16px",
+        borderRadius: isUser ? "18px 18px 4px 18px" : "18px 18px 18px 4px",
+        background: isUser
+          ? "linear-gradient(135deg, #845ec2, #c77dff)"
+          : "rgba(255,255,255,0.07)",
+        color: "#f0f0f0",
+        fontSize: 14,
+        lineHeight: 1.6,
+        border: isUser ? "none" : "1px solid rgba(255,255,255,0.1)",
+        backdropFilter: "blur(4px)",
+        boxShadow: isUser ? "0 4px 16px rgba(132,94,194,0.4)" : "none",
+      }}>
+        {msg.text}
+        {msg.score !== undefined && (
+          <div style={{
+            marginTop: 8, fontSize: 11, opacity: 0.5,
+            display: "flex", alignItems: "center", gap: 4,
+          }}>
+            <span>📊</span>
+            <span>Confidence: {Math.round(msg.score * 100)}%</span>
+          </div>
+        )}
+      </div>
+      {isUser && (
+        <div style={{
+          width: 34, height: 34, borderRadius: "50%", flexShrink: 0,
+          background: "linear-gradient(135deg, #f8961e, #f72585)",
+          display: "flex", alignItems: "center", justifyContent: "center",
+          fontSize: 16, marginLeft: 10, marginTop: 2,
+        }}>👤</div>
+      )}
+    </div>
+  );
+}
+
+// ─── Suggested Questions ──────────────────────────────────────────────────────
+const SUGGESTIONS = [
+  "How do I reset my password?",
+  "What is the return policy?",
+  "How long does shipping take?",
+  "Do you ship internationally?",
+];
+
+// ─── Main App ─────────────────────────────────────────────────────────────────
+export default function FAQChatbot() {
+  const [messages, setMessages] = useState([
+    {
+      role: "bot",
+      text: "Hello! 👋 I'm your FAQ assistant. Ask me anything about orders, shipping, returns, payments, and more. I'll find the best answer for you!",
+    },
+  ]);
+  const [input, setInput] = useState("");
+  const [typing, setTyping] = useState(false);
+  const bottomRef = useRef(null);
+  const inputRef = useRef(null);
+
+  useEffect(() => {
+    bottomRef.current?.scrollIntoView({ behavior: "smooth" });
+  }, [messages, typing]);
+
+  function handleSend(text) {
+    const query = (text || input).trim();
+    if (!query) return;
+    setInput("");
+    setMessages((prev) => [...prev, { role: "user", text: query }]);
+    setTyping(true);
+    setTimeout(() => {
+      const match = findBestMatch(query, faqVectors, faqIdf);
+      let response;
+      if (match) {
+        response = {
+          role: "bot",
+          text: FAQ_DATA[match.index].a,
+          score: match.score,
+          matched: FAQ_DATA[match.index].q,
+        };
+      } else {
+        response = {
+          role: "bot",
+          text: "I'm sorry, I couldn't find a close match for your question. Try rephrasing, or contact our support team directly at support@store.com.",
+        };
+      }
+      setTyping(false);
+      setMessages((prev) => [...prev, response]);
+    }, 700 + Math.random() * 400);
+  }
+
+  function handleKey(e) {
+    if (e.key === "Enter" && !e.shiftKey) {
+      e.preventDefault();
+      handleSend();
+    }
+  }
+
+  return (
+    <div style={{
+      minHeight: "100vh",
+      background: "radial-gradient(ellipse at 20% 20%, #1a0533 0%, #0d0d1a 60%, #001a2c 100%)",
+      display: "flex",
+      alignItems: "center",
+      justifyContent: "center",
+      fontFamily: "'Georgia', 'Times New Roman', serif",
+      padding: 20,
+    }}>
+      <style>{`
+        @keyframes fadeSlide { from { opacity:0; transform:translateY(10px); } to { opacity:1; transform:translateY(0); } }
+        @keyframes pulse { 0%,100% { transform:scale(1); opacity:0.6; } 50% { transform:scale(1.4); opacity:1; } }
+        @keyframes shimmer { 0% { background-position: -200% center; } 100% { background-position: 200% center; } }
+        ::-webkit-scrollbar { width: 4px; }
+        ::-webkit-scrollbar-track { background: transparent; }
+        ::-webkit-scrollbar-thumb { background: rgba(132,94,194,0.4); border-radius: 4px; }
+        .send-btn:hover { transform: scale(1.08); background: linear-gradient(135deg, #a855f7, #ec4899) !important; }
+        .suggestion-btn:hover { background: rgba(132,94,194,0.25) !important; border-color: rgba(199,125,255,0.6) !important; transform: translateY(-1px); }
+        .send-btn, .suggestion-btn { transition: all 0.2s ease; }
+      `}</style>
+
+      <div style={{
+        width: "100%", maxWidth: 520,
+        display: "flex", flexDirection: "column", gap: 0,
+        background: "rgba(255,255,255,0.03)",
+        borderRadius: 24,
+        border: "1px solid rgba(255,255,255,0.08)",
+        backdropFilter: "blur(20px)",
+        boxShadow: "0 32px 80px rgba(0,0,0,0.6), 0 0 0 1px rgba(132,94,194,0.2), inset 0 1px 0 rgba(255,255,255,0.05)",
+        overflow: "hidden",
+      }}>
+
+        {/* Header */}
+        <div style={{
+          padding: "20px 24px",
+          background: "linear-gradient(135deg, rgba(132,94,194,0.3), rgba(0,201,167,0.15))",
+          borderBottom: "1px solid rgba(255,255,255,0.08)",
+          display: "flex", alignItems: "center", gap: 14,
+        }}>
+          <div style={{
+            width: 46, height: 46, borderRadius: "50%",
+            background: "linear-gradient(135deg, #00c9a7, #845ec2)",
+            display: "flex", alignItems: "center", justifyContent: "center",
+            fontSize: 22, boxShadow: "0 0 20px rgba(0,201,167,0.5)",
+          }}>🤖</div>
+          <div>
+            <div style={{
+              fontSize: 17, fontWeight: 700, color: "#fff", letterSpacing: 0.3,
+              background: "linear-gradient(90deg, #e0c3fc, #8ec5fc, #a8ff78)",
+              backgroundSize: "200% auto",
+              WebkitBackgroundClip: "text", WebkitTextFillColor: "transparent",
+              animation: "shimmer 4s linear infinite",
+            }}>FAQ Assistant</div>
+            <div style={{ fontSize: 12, color: "#00c9a7", display: "flex", alignItems: "center", gap: 5 }}>
+              <span style={{ width: 6, height: 6, borderRadius: "50%", background: "#00c9a7", display:"inline-block", animation:"pulse 2s infinite" }}/>
+              Online · NLP-powered matching
+            </div>
+          </div>
+          <div style={{
+            marginLeft: "auto", fontSize: 11, color: "rgba(255,255,255,0.4)",
+            textAlign: "right", lineHeight: 1.5,
+          }}>
+            <div>{FAQ_DATA.length} FAQs</div>
+            <div>TF-IDF + Cosine</div>
+          </div>
+        </div>
+
+        {/* Suggestions */}
+        <div style={{ padding: "12px 16px 0", display: "flex", flexWrap: "wrap", gap: 7 }}>
+          {SUGGESTIONS.map((s) => (
+            <button key={s} className="suggestion-btn" onClick={() => handleSend(s)} style={{
+              padding: "6px 12px", borderRadius: 20, fontSize: 12,
+              background: "rgba(132,94,194,0.12)",
+              border: "1px solid rgba(132,94,194,0.35)",
+              color: "#c77dff", cursor: "pointer", whiteSpace: "nowrap",
+            }}>{s}</button>
+          ))}
+        </div>
+
+        {/* Messages */}
+        <div style={{
+          padding: "16px 16px 8px",
+          overflowY: "auto",
+          height: 380,
+          display: "flex", flexDirection: "column",
+        }}>
+          {messages.map((msg, i) => (
+            <div key={i}>
+              <Message msg={msg} />
+              {msg.matched && (
+                <div style={{
+                  marginTop: -8, marginBottom: 12, marginLeft: 44,
+                  fontSize: 11, color: "rgba(255,255,255,0.3)",
+                  fontStyle: "italic",
+                }}>
+                  Matched: "{msg.matched}"
+                </div>
+              )}
+            </div>
+          ))}
+          {typing && (
+            <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 12 }}>
+              <div style={{
+                width: 34, height: 34, borderRadius: "50%",
+                background: "linear-gradient(135deg, #00c9a7, #845ec2)",
+                display: "flex", alignItems: "center", justifyContent: "center", fontSize: 16,
+              }}>🤖</div>
+              <div style={{
+                background: "rgba(255,255,255,0.07)", borderRadius: "18px 18px 18px 4px",
+                padding: "12px 18px", border: "1px solid rgba(255,255,255,0.1)",
+                display: "flex", gap: 5, alignItems: "center",
+              }}>
+                {[0,1,2].map(i => (
+                  <span key={i} style={{
+                    width: 7, height: 7, borderRadius: "50%", background: "#845ec2",
+                    display: "inline-block",
+                    animation: `pulse 1s ease-in-out ${i * 0.2}s infinite`,
+                  }}/>
+                ))}
+              </div>
+            </div>
+          )}
+          <div ref={bottomRef} />
+        </div>
+
+        {/* Input */}
+        <div style={{
+          padding: "12px 16px 18px",
+          borderTop: "1px solid rgba(255,255,255,0.07)",
+          display: "flex", gap: 10, alignItems: "flex-end",
+        }}>
+          <textarea
+            ref={inputRef}
+            value={input}
+            onChange={(e) => setInput(e.target.value)}
+            onKeyDown={handleKey}
+            placeholder="Ask a question about orders, shipping, returns…"
+            rows={1}
+            style={{
+              flex: 1, resize: "none", border: "1px solid rgba(255,255,255,0.12)",
+              borderRadius: 14, padding: "11px 15px",
+              background: "rgba(255,255,255,0.05)",
+              color: "#f0f0f0", fontSize: 14, outline: "none",
+              fontFamily: "inherit", lineHeight: 1.5,
+              transition: "border-color 0.2s",
+            }}
+            onFocus={(e) => e.target.style.borderColor = "rgba(132,94,194,0.7)"}
+            onBlur={(e) => e.target.style.borderColor = "rgba(255,255,255,0.12)"}
+          />
+          <button
+            className="send-btn"
+            onClick={() => handleSend()}
+            disabled={!input.trim()}
+            style={{
+              width: 44, height: 44, borderRadius: "50%", border: "none",
+              background: input.trim()
+                ? "linear-gradient(135deg, #845ec2, #c77dff)"
+                : "rgba(255,255,255,0.08)",
+              color: input.trim() ? "#fff" : "rgba(255,255,255,0.3)",
+              cursor: input.trim() ? "pointer" : "default",
+              fontSize: 18, display: "flex", alignItems: "center", justifyContent: "center",
+              flexShrink: 0,
+            }}
+          >➤</button>
+        </div>
+      </div>
+    </div>
+  );
+}
